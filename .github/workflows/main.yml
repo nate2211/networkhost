@@ -4,15 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       nativegateway_path:
-        description: 'Optional path to nativegateway (e.g. server/nativegateway)'
+        description: 'NativeGateway source directory relative to repository root'
         required: false
         type: string
-        default: ''
-      full_router:
-        description: 'Also build full router DLL package (requires complete source and helper scripts)'
-        required: false
-        type: boolean
-        default: false
+        default: '.'
 
 permissions:
   contents: read
@@ -23,35 +18,24 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+
       - name: Locate NativeGateway sources
         shell: pwsh
         env:
           REQUESTED_PATH: ${{ inputs.nativegateway_path }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $files = @('CMakeLists.txt','native_gateway.cpp','native_host.cpp','native_tls.cpp')
-          if ($env:REQUESTED_PATH) {
-            $candidates = @(Join-Path $env:GITHUB_WORKSPACE $env:REQUESTED_PATH)
-          } else {
-            $candidates = @(Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Filter CMakeLists.txt -File -Recurse | Where-Object { $_.Directory.Name -eq 'nativegateway' } | ForEach-Object { $_.DirectoryName })
+          $relative = $env:REQUESTED_PATH
+          if ([string]::IsNullOrWhiteSpace($relative)) { $relative = '.' }
+          $source = (Resolve-Path -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $relative)).Path
+          foreach ($file in @('CMakeLists.txt','native_gateway.cpp','native_host.cpp','native_tls.cpp')) {
+            if (!(Test-Path -LiteralPath (Join-Path $source $file) -PathType Leaf)) {
+              throw "Missing source file: $file in $source"
+            }
           }
-          $valid = @()
-          foreach ($dir in $candidates) {
-            $missing = @($files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dir $_) -PathType Leaf) })
-            if ($missing.Count -eq 0) { $valid += $dir }
-            else { Write-Host "Incomplete: $dir ; missing: $($missing -join ', ')" }
-          }
-          if ($valid.Count -ne 1) {
-            Write-Host 'Tracked source and archive paths:'
-            git ls-files | Where-Object { $_ -match 'nativegateway|BUILD_.*\.cmd|\.zip$' } | Select-Object -First 150
-            throw "Found $($valid.Count) complete NativeGateway source directories. Commit the four extracted source files, or specify nativegateway_path when multiple copies exist."
-          }
-          $source = (Resolve-Path -LiteralPath $valid[0]).Path
           "NG_SOURCE=$source" >> $env:GITHUB_ENV
           Write-Host "Using $source"
+
       - name: Install dependencies and compile NativeGateway
         shell: pwsh
         run: |
@@ -61,7 +45,9 @@ jobs:
           if (-not $root) { $root = 'C:\vcpkg' }
           $vcpkg = Join-Path $root 'vcpkg.exe'
           $toolchain = Join-Path $root 'scripts/buildsystems/vcpkg.cmake'
-          if (!(Test-Path $vcpkg) -or !(Test-Path $toolchain)) { throw "Missing vcpkg installation: $root" }
+          if (!(Test-Path $vcpkg) -or !(Test-Path $toolchain)) {
+            throw "Missing vcpkg installation: $root"
+          }
           $env:VCPKG_ROOT = $root
           Remove-Item Env:VCPKG_FORCE_SYSTEM_BINARIES -ErrorAction SilentlyContinue
           Remove-Item Env:VCPKG_FORCE_DOWNLOADED_BINARIES -ErrorAction SilentlyContinue
@@ -74,6 +60,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "CMake build failed: $LASTEXITCODE" }
           "NG_BUILD=$build" >> $env:GITHUB_ENV
           "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+
       - name: Verify and stage native binaries
         shell: pwsh
         run: |
@@ -89,8 +76,23 @@ jobs:
             $pe = [BitConverter]::ToInt32($bytes,60)
             if ($pe -lt 0 -or $pe -gt ($bytes.Length - 26)) { throw "Invalid PE offset: $name" }
             if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,($pe+4)) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes,($pe+24)) -ne 0x20b) { throw "Not Windows x64 PE32+: $name" }
-            Copy-Item -LiteralPath $path -Destination $out
+            Copy-Item -LiteralPath $path -Destination $out -Force
           }
           Get-ChildItem -Path (Join-Path $release '*.dll') -File | Copy-Item -Destination $out -Force
           $deps = Join-Path $env:VCPKG_ROOT 'installed/x64-windows/bin'
-          if (Test-Path $deps) { Get-ChildItem -Path (Join-Path $deps '*.dll') -File | Copy-Item -Destination $out -Force }
+          if (Test-Path $deps) {
+            Get-ChildItem -Path (Join-Path $deps '*.dll') -File | Copy-Item -Destination $out -Force
+          }
+          Get-ChildItem -LiteralPath $out -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding utf8
+          Get-ChildItem -LiteralPath $out | Format-Table Name,Length
+
+      - name: Upload compiled Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: NativeGateway-Windows-x64
+          path: ${{ runner.temp }}/nativegateway-artifact/
+          if-no-files-found: error
+          retention-days: 30
