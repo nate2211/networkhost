@@ -3,19 +3,17 @@ cmake_minimum_required(VERSION 3.15)
 
 project(NativeGateway LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-
-# Native route DLL
 add_library(NativeGateway SHARED native_gateway.cpp)
+target_compile_features(NativeGateway PRIVATE cxx_std_17)
 
-# Boost.JSON must be linked, not compiled inline.
+# Boost dependencies
 find_package(Boost 1.75 CONFIG REQUIRED COMPONENTS json)
 find_package(Threads REQUIRED)
 
-# Native HTTP / WebSocket / SSE runtime
+# Native HTTP / WebSocket / RPC runtime
 add_executable(NativeGatewayHost native_host.cpp)
+
+target_compile_features(NativeGatewayHost PRIVATE cxx_std_17)
 
 target_link_libraries(NativeGatewayHost PRIVATE
     Boost::headers
@@ -32,7 +30,6 @@ if(WIN32)
     target_compile_definitions(NativeGatewayHost PRIVATE
         _WIN32_WINNT=0x0A00
         NOMINMAX
-        WIN32_LEAN_AND_MEAN
     )
 
     target_link_libraries(NativeGatewayHost PRIVATE
@@ -41,8 +38,8 @@ if(WIN32)
     )
 endif()
 
-# Native TLS / HTTP2 runtime
-option(NG_BUILD_TLS "Build native TLS host" ON)
+# Native HTTPS / TLS / HTTP2 / JSON-RPC runtime
+option(NG_BUILD_TLS "Build OpenSSL/nghttp2 native TLS host" ON)
 
 if(NG_BUILD_TLS)
 
@@ -60,12 +57,16 @@ if(NG_BUILD_TLS)
 
     add_executable(NativeGatewayTLS native_tls.cpp)
 
+    target_compile_features(NativeGatewayTLS PRIVATE cxx_std_17)
+
     target_include_directories(NativeGatewayTLS PRIVATE
         ${NGHTTP2_INCLUDE_DIR}
     )
 
+    # Required for V12 HTTPS RPC and JSON telemetry
     target_link_libraries(NativeGatewayTLS PRIVATE
         Boost::headers
+        Boost::json
         Threads::Threads
         OpenSSL::SSL
         OpenSSL::Crypto
@@ -81,7 +82,6 @@ if(NG_BUILD_TLS)
         target_compile_definitions(NativeGatewayTLS PRIVATE
             _WIN32_WINNT=0x0A00
             NOMINMAX
-            WIN32_LEAN_AND_MEAN
         )
 
         target_link_libraries(NativeGatewayTLS PRIVATE
