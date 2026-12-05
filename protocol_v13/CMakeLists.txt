@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.15)
+project(ProtocolDiagnostics LANGUAGES CXX)
+add_library(NativeProtocolShape SHARED NativeProtocolShape.cpp)
+if(WIN32)
+  add_library(NativeSocketInventory SHARED NativeSocketInventory.cpp)
+  target_compile_features(NativeSocketInventory PRIVATE cxx_std_17)
+  target_link_libraries(NativeSocketInventory PRIVATE iphlpapi ws2_32)
+endif()
