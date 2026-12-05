@@ -1,0 +1,34 @@
+
+name: Build Windows x64 network hosts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies and build
+        shell: cmd
+        run: |
+          if not defined VCPKG_ROOT set "VCPKG_ROOT=C:\vcpkg"
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          call BUILD_AND_PACKAGE_WINDOWS.cmd || exit /b 1
+
+      - name: Upload verified Windows ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: P2Pool-Router-Windows-x64
+          path: ../P2Pool_Router_NativeGateway_Windows_x64.zip
+          if-no-files-found: error
