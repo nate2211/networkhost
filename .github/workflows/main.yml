@@ -2,6 +2,17 @@ name: Build Windows x64 network hosts
 
 on:
   workflow_dispatch:
+    inputs:
+      nativegateway_path:
+        description: 'Optional path to nativegateway (e.g. server/nativegateway)'
+        required: false
+        type: string
+        default: ''
+      full_router:
+        description: 'Also build full router DLL package (requires complete source and helper scripts)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -9,59 +20,77 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
-      - name: Locate router source and build scripts
+      - name: Locate NativeGateway sources
+        shell: pwsh
+        env:
+          REQUESTED_PATH: ${{ inputs.nativegateway_path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @('CMakeLists.txt','native_gateway.cpp','native_host.cpp','native_tls.cpp')
+          if ($env:REQUESTED_PATH) {
+            $candidates = @(Join-Path $env:GITHUB_WORKSPACE $env:REQUESTED_PATH)
+          } else {
+            $candidates = @(Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Filter CMakeLists.txt -File -Recurse | Where-Object { $_.Directory.Name -eq 'nativegateway' } | ForEach-Object { $_.DirectoryName })
+          }
+          $valid = @()
+          foreach ($dir in $candidates) {
+            $missing = @($files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dir $_) -PathType Leaf) })
+            if ($missing.Count -eq 0) { $valid += $dir }
+            else { Write-Host "Incomplete: $dir ; missing: $($missing -join ', ')" }
+          }
+          if ($valid.Count -ne 1) {
+            Write-Host 'Tracked source and archive paths:'
+            git ls-files | Where-Object { $_ -match 'nativegateway|BUILD_.*\.cmd|\.zip$' } | Select-Object -First 150
+            throw "Found $($valid.Count) complete NativeGateway source directories. Commit the four extracted source files, or specify nativegateway_path when multiple copies exist."
+          }
+          $source = (Resolve-Path -LiteralPath $valid[0]).Path
+          "NG_SOURCE=$source" >> $env:GITHUB_ENV
+          Write-Host "Using $source"
+      - name: Install dependencies and compile NativeGateway
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $matches = @(Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Recurse -File -Filter 'BUILD_AND_PACKAGE_WINDOWS.cmd' | Where-Object {
-            (Test-Path (Join-Path $_.DirectoryName 'nativegateway/CMakeLists.txt')) -and
-            (Test-Path (Join-Path $_.DirectoryName 'BUILD_WINDOWS_NETWORKHOST.cmd')) -and
-            (Test-Path (Join-Path $_.DirectoryName 'package_windows_networkhost.py')) -and
-            (Test-Path (Join-Path $_.DirectoryName 'verify_networkhost_binaries.py'))
-          })
-          if ($matches.Count -ne 1) {
-            Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Force | Select-Object Name
-            throw "Expected exactly one complete router source tree, found $($matches.Count). Commit the extracted V9 CMake Fix source and all build scripts, or remove duplicate source trees."
-          }
-          $root = $matches[0].DirectoryName
-          $archive = Join-Path (Split-Path -Parent $root) 'P2Pool_Router_NativeGateway_Windows_x64.zip'
-          "ROUTER_SOURCE=$root" >> $env:GITHUB_ENV
-          "ROUTER_ARCHIVE=$archive" >> $env:GITHUB_ENV
-          Write-Host "Router source: $root"
-          if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
-
-      - name: Install dependencies and compile all network hosts
-        shell: cmd
-        run: |
-          if not defined VCPKG_ROOT if defined VCPKG_INSTALLATION_ROOT set "VCPKG_ROOT=%VCPKG_INSTALLATION_ROOT%"
-          if not defined VCPKG_ROOT set "VCPKG_ROOT=C:\vcpkg"
-          if not exist "%VCPKG_ROOT%\vcpkg.exe" exit /b 1
-          set "VCPKG_FORCE_SYSTEM_BINARIES="
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          cd /d "%ROUTER_SOURCE%" || exit /b 1
-          call ".\BUILD_AND_PACKAGE_WINDOWS.cmd" || exit /b 1
-
-      - name: Stage verified Windows ZIP
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $root) { $root = $env:VCPKG_ROOT }
+          if (-not $root) { $root = 'C:\vcpkg' }
+          $vcpkg = Join-Path $root 'vcpkg.exe'
+          $toolchain = Join-Path $root 'scripts/buildsystems/vcpkg.cmake'
+          if (!(Test-Path $vcpkg) -or !(Test-Path $toolchain)) { throw "Missing vcpkg installation: $root" }
+          $env:VCPKG_ROOT = $root
+          Remove-Item Env:VCPKG_FORCE_SYSTEM_BINARIES -ErrorAction SilentlyContinue
+          Remove-Item Env:VCPKG_FORCE_DOWNLOADED_BINARIES -ErrorAction SilentlyContinue
+          & $vcpkg install --classic boost-config boost-asio boost-beast boost-json openssl nghttp2 --triplet x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg failed: $LASTEXITCODE" }
+          $build = Join-Path $env:RUNNER_TEMP 'nativegateway-build'
+          & cmake -S $env:NG_SOURCE -B $build -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" '-DVCPKG_TARGET_TRIPLET=x64-windows' '-DVCPKG_MANIFEST_MODE=OFF' '-DNG_BUILD_TLS=ON'
+          if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed: $LASTEXITCODE" }
+          & cmake --build $build --config Release --parallel 4 --target NativeGateway NativeGatewayHost NativeGatewayTLS
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed: $LASTEXITCODE" }
+          "NG_BUILD=$build" >> $env:GITHUB_ENV
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+      - name: Verify and stage native binaries
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not (Test-Path -LiteralPath $env:ROUTER_ARCHIVE -PathType Leaf)) {
-            throw "Build completed without expected archive: $env:ROUTER_ARCHIVE"
-          }
-          $out = Join-Path $env:RUNNER_TEMP 'networkhost-artifacts'
+          $release = Join-Path $env:NG_BUILD 'Release'
+          $out = Join-Path $env:RUNNER_TEMP 'nativegateway-artifact'
           New-Item -ItemType Directory -Path $out -Force | Out-Null
-          Copy-Item -LiteralPath $env:ROUTER_ARCHIVE -Destination $out -Force
-
-      - name: Upload verified Windows ZIP
-        uses: actions/upload-artifact@v4
-        with:
-          name: P2Pool-Router-Windows-x64
-          path: ${{ runner.temp }}/networkhost-artifacts/P2Pool_Router_NativeGateway_Windows_x64.zip
-          if-no-files-found: error
+          foreach ($name in @('NativeGateway.dll','NativeGatewayHost.exe','NativeGatewayTLS.exe')) {
+            $path = Join-Path $release $name
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing build output: $path" }
+            $bytes = [IO.File]::ReadAllBytes($path)
+            if ($bytes.Length -lt 64 -or [BitConverter]::ToUInt16($bytes,0) -ne 0x5a4d) { throw "Not a PE file: $name" }
+            $pe = [BitConverter]::ToInt32($bytes,60)
+            if ($pe -lt 0 -or $pe -gt ($bytes.Length - 26)) { throw "Invalid PE offset: $name" }
+            if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,($pe+4)) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes,($pe+24)) -ne 0x20b) { throw "Not Windows x64 PE32+: $name" }
+            Copy-Item -LiteralPath $path -Destination $out
+          }
+          Get-ChildItem -Path (Join-Path $release '*.dll') -File | Copy-Item -Destination $out -Force
+          $deps = Join-Path $env:VCPKG_ROOT 'installed/x64-windows/bin'
+          if (Test-Path $deps) { Get-ChildItem -Path (Join-Path $deps '*.dll') -File | Copy-Item -Destination $out -Force }
