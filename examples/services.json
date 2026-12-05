@@ -1,0 +1,5 @@
+{
+  "/services/audiomasterlab": {"service":"AudioMasterLab","configured":true},
+  "/services/musicstudiolab": {"service":"MusicStudioLab","configured":true},
+  "/services/cloudcord": {"service":"Cloud-Cord","configured":true}
+}

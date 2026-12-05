@@ -1,0 +1,5 @@
+# Optional Python gRPC service. Native TLS requires C++ OpenSSL/nghttp2 instead.
+grpcio>=1.60
+protobuf>=4.25
+# Optional standalone HTTP/3 adapter (not required for the C++ host).
+hypercorn[h3]>=0.17
