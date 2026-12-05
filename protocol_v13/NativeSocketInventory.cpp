@@ -1,6 +1,7 @@
 // Windows read-only, exact PID TCP/UDP inventory. No raw sockets, hooks or packet injection.
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
 #include <vector>
