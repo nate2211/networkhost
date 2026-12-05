@@ -1,4 +1,3 @@
-
 name: Build Windows x64 network hosts
 
 on:
@@ -10,25 +9,59 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 60
-
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Install dependencies and build
+      - name: Locate router source and build scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $matches = @(Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Recurse -File -Filter 'BUILD_AND_PACKAGE_WINDOWS.cmd' | Where-Object {
+            (Test-Path (Join-Path $_.DirectoryName 'nativegateway/CMakeLists.txt')) -and
+            (Test-Path (Join-Path $_.DirectoryName 'BUILD_WINDOWS_NETWORKHOST.cmd')) -and
+            (Test-Path (Join-Path $_.DirectoryName 'package_windows_networkhost.py')) -and
+            (Test-Path (Join-Path $_.DirectoryName 'verify_networkhost_binaries.py'))
+          })
+          if ($matches.Count -ne 1) {
+            Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Force | Select-Object Name
+            throw "Expected exactly one complete router source tree, found $($matches.Count). Commit the extracted V9 CMake Fix source and all build scripts, or remove duplicate source trees."
+          }
+          $root = $matches[0].DirectoryName
+          $archive = Join-Path (Split-Path -Parent $root) 'P2Pool_Router_NativeGateway_Windows_x64.zip'
+          "ROUTER_SOURCE=$root" >> $env:GITHUB_ENV
+          "ROUTER_ARCHIVE=$archive" >> $env:GITHUB_ENV
+          Write-Host "Router source: $root"
+          if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+
+      - name: Install dependencies and compile all network hosts
         shell: cmd
         run: |
+          if not defined VCPKG_ROOT if defined VCPKG_INSTALLATION_ROOT set "VCPKG_ROOT=%VCPKG_INSTALLATION_ROOT%"
           if not defined VCPKG_ROOT set "VCPKG_ROOT=C:\vcpkg"
+          if not exist "%VCPKG_ROOT%\vcpkg.exe" exit /b 1
+          set "VCPKG_FORCE_SYSTEM_BINARIES="
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          call BUILD_AND_PACKAGE_WINDOWS.cmd || exit /b 1
+          cd /d "%ROUTER_SOURCE%" || exit /b 1
+          call ".\BUILD_AND_PACKAGE_WINDOWS.cmd" || exit /b 1
+
+      - name: Stage verified Windows ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath $env:ROUTER_ARCHIVE -PathType Leaf)) {
+            throw "Build completed without expected archive: $env:ROUTER_ARCHIVE"
+          }
+          $out = Join-Path $env:RUNNER_TEMP 'networkhost-artifacts'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          Copy-Item -LiteralPath $env:ROUTER_ARCHIVE -Destination $out -Force
 
       - name: Upload verified Windows ZIP
         uses: actions/upload-artifact@v4
         with:
           name: P2Pool-Router-Windows-x64
-          path: ../P2Pool_Router_NativeGateway_Windows_x64.zip
+          path: ${{ runner.temp }}/networkhost-artifacts/P2Pool_Router_NativeGateway_Windows_x64.zip
           if-no-files-found: error
