@@ -1,0 +1,70 @@
+name: Build V13 native protocol diagnostics
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build x64 DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = Join-Path $env:RUNNER_TEMP 'protocol-v13-build'
+          cmake -S tools/protocol_v13 -B $build -G 'Visual Studio 17 2022' -A x64
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed' }
+          cmake --build $build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'CMake build failed' }
+          $out = Join-Path $env:RUNNER_TEMP 'protocol-v13-artifact'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          foreach ($name in @('NativeProtocolShape.dll','NativeSocketInventory.dll')) {
+            $file = Join-Path $build "Release/$name"
+            Copy-Item -LiteralPath $file -Destination $out
+          }
+          "DIAG_OUT=$out" >> $env:GITHUB_ENV
+      - name: Exercise DLL exports on Windows
+        shell: pwsh
+        run: |
+          @'
+          import ctypes as C, os, pathlib, socket, struct
+          root=pathlib.Path(os.environ['DIAG_OUT'])
+          for name in ('NativeProtocolShape.dll','NativeSocketInventory.dll'):
+              raw=(root/name).read_bytes()
+              off=struct.unpack_from('<I',raw,60)[0]
+              assert raw[:2]==b'MZ' and raw[off:off+4]==b'PE\0\0'
+              assert struct.unpack_from('<H',raw,off+4)[0]==0x8664
+          lib=C.CDLL(str(root/'NativeProtocolShape.dll'))
+          lib.protocol_shape_abi.restype=C.c_uint
+          assert lib.protocol_shape_abi()==1
+          lib.protocol_shape.argtypes=[C.c_uint,C.c_char_p,C.c_uint]
+          lib.protocol_shape.restype=C.c_int
+          assert lib.protocol_shape(6,b'\x05\x01\x00',3)==1
+          assert lib.protocol_shape(6,b'\x05\xff\x00',3)<0
+          class Row(C.Structure):
+              _fields_=[(k,C.c_uint32) for k in ('family','transport','pid','state','local_port','remote_port')]
+          inv=C.CDLL(str(root/'NativeSocketInventory.dll'))
+          inv.socket_inventory_abi.restype=C.c_uint
+          assert inv.socket_inventory_abi()==1
+          inv.socket_inventory.argtypes=[C.c_uint,C.POINTER(Row),C.c_uint]
+          inv.socket_inventory.restype=C.c_int
+          with socket.socket() as s:
+              s.bind(('127.0.0.1',0));s.listen()
+              rows=(Row*4096)();n=inv.socket_inventory(os.getpid(),rows,4096)
+              assert 0<n<=4096 and any(r.pid==os.getpid() and r.local_port==s.getsockname()[1] for r in rows[:n])
+          print('Windows DLL load, shape and OS socket tests passed')
+          '@ | Set-Content -Path "$env:RUNNER_TEMP/test_protocol_dll.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/test_protocol_dll.py"
+          if ($LASTEXITCODE -ne 0) { throw 'Native smoke tests failed' }
+      - name: Upload native diagnostics
+        uses: actions/upload-artifact@v4
+        with:
+          name: NativeProtocolDiagnostics-Windows-x64
+          path: ${{ runner.temp }}/protocol-v13-artifact/
+          if-no-files-found: error
+          retention-days: 30
